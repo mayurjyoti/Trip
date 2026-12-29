@@ -1,0 +1,268 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Over — Walkie-talkie with friends map</title>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700&family=Barlow:wght@400;600&display=swap" rel="stylesheet">
+<link href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css" rel="stylesheet">
+<style>
+:root{--yellow:#f5c400;--body:#1d2a33;--lcd:#c5d6b8;--ink:#101a10;--red:#d93a26}
+*{box-sizing:border-box}
+body{margin:0;min-height:100dvh;font:16px Barlow,sans-serif;background:var(--body);color:#fff}
+h1{font:700 64px/1 'Barlow Condensed',sans-serif;margin:0;color:var(--yellow)}
+[hidden]{display:none!important}
+form{max-width:380px;margin:0 auto;padding:7vh 20px;display:grid;gap:12px}
+input,button{font:inherit;padding:14px;border-radius:8px;border:2px solid transparent;width:100%}
+input{background:#fff;color:#111}
+button{background:var(--yellow);color:var(--ink);font-weight:600;cursor:pointer}
+button.plain{background:none;color:#fff;border-color:#ffffff55}
+button:disabled{opacity:.5;cursor:not-allowed}
+small{line-height:1.45;color:#e7edf0}
+#app{height:100dvh;display:flex;flex-direction:column}
+#map{flex:1;min-height:180px}
+#deck{padding:12px 16px calc(16px + env(safe-area-inset-bottom));display:grid;gap:12px;border-top:6px solid var(--yellow)}
+#lcd{background:var(--lcd);color:var(--ink);border-radius:6px;padding:10px 12px;display:flex;justify-content:space-between;gap:8px}
+#ptt{width:132px;height:132px;border-radius:50%;margin:auto;font:700 30px 'Barlow Condensed',sans-serif;border:10px solid #0b1217;touch-action:none;user-select:none}
+#ptt.on{background:var(--red);color:#fff}
+#msg{min-height:20px;color:var(--yellow)}
+#panel{max-height:28dvh;overflow:auto;background:#14212a;padding:8px;border-radius:8px}
+#panel input{margin:5px 0}
+.panelrow{padding:8px;border-bottom:1px solid #ffffff22}
+</style>
+</head>
+<body>
+<form id="login">
+  <h1>Over</h1>
+  <p>Talk to your friends and see where they are.</p>
+  <input id="email" type="email" placeholder="Email" required autocomplete="email">
+  <input id="pass" type="password" placeholder="Password (6+ characters)" required minlength="6" autocomplete="current-password">
+  <input id="room" placeholder="Group code" autocomplete="off">
+  <button type="submit" id="loginBtn">Log in</button>
+  <button type="button" id="signupBtn" class="plain">Create account</button>
+  <button type="button" id="resendBtn" class="plain">Resend verification email</button>
+  <button type="button" id="adminBtn" class="plain">Admin log in</button>
+  <small>Location is shared with approved members of the group while you are using the app. Only join a group you trust. Your browser will ask before using location or microphone.</small>
+  <div id="err" role="alert"></div>
+</form>
+
+<div id="app" hidden>
+  <div id="map"></div>
+  <div id="deck">
+    <div id="lcd"><span id="who"></span><span id="status">Ready</span></div>
+    <button id="ptt">Hold to talk</button>
+    <div id="msg" role="status"></div>
+    <div id="panel" hidden></div>
+    <button id="out" class="plain">Log out and stop sharing</button>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script>
+const firebaseConfig = {
+  apiKey: "AIzaSyBVMOO6ruCAe1nJ2MXGdeWzTPSTDUjlC-I",
+  authDomain: "trip-53568.firebaseapp.com",
+  databaseURL: "https://trip-53568-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId: "trip-53568",
+  storageBucket: "trip-53568.firebasestorage.app",
+  messagingSenderId: "202962943528",
+  appId: "1:202962943528:web:a1b1ea9610c3f3f0fb7f1d"
+};
+
+firebase.initializeApp(firebaseConfig);
+const auth = firebase.auth();
+const db = firebase.database();
+const $ = id => document.getElementById(id);
+const player = new Audio(), queue = [], markers = {};
+let map, roomRef, me, watchId = null, stream = null, rec = null;
+let holding = false, playing = false, isAdmin = false, membersListener = null;
+const codePattern = /^[A-Za-z0-9_-]{8,}$/;
+
+function showError(message){ $('err').textContent = message || ''; }
+function showMessage(message){ $('msg').textContent = message || ''; }
+function validRoom(code){ return codePattern.test(code); }
+
+async function signUp(){
+  showError('');
+  try{
+    const result = await auth.createUserWithEmailAndPassword($('email').value.trim(), $('pass').value);
+    await result.user.sendEmailVerification();
+    await auth.signOut();
+    showError('Verification email sent. Open the email and verify your address, then log in.');
+  }catch(e){ showError(e.message); }
+}
+async function login(adminMode=false){
+  showError('');
+  const code = $('room').value.trim();
+  if(!adminMode && !validRoom(code)){ showError('Enter a group code with at least 8 letters, numbers, _ or -.'); return; }
+  try{
+    const result = await auth.signInWithEmailAndPassword($('email').value.trim(), $('pass').value);
+    const user = result.user;
+    if(!user.emailVerified){
+      await auth.signOut();
+      showError('Please verify your email first. Use Resend verification email if needed.');
+      return;
+    }
+    const adminSnap = await db.ref('admins/' + user.uid).once('value');
+    const adminOK = adminSnap.val() === true;
+    if(adminMode){
+      if(!adminOK){ await auth.signOut(); throw new Error('This account is not an administrator.'); }
+      isAdmin = true; openAdmin(user); return;
+    }
+    const banned = await db.ref('banned/' + user.uid).once('value');
+    if(banned.exists()){ await auth.signOut(); throw new Error('This account is blocked.'); }
+    const invite = await db.ref('rooms/' + code + '/invites/' + user.uid).once('value');
+    if(invite.val() !== true){ await auth.signOut(); throw new Error('You have not been invited to this group. Ask its admin for access.'); }
+    await db.ref('rooms/' + code + '/members/' + user.uid).set({
+      name: (user.email || 'member').split('@')[0],
+      joinedAt: firebase.database.ServerValue.TIMESTAMP
+    });
+    await join(user, code);
+  }catch(e){ showError(e.message); }
+}
+async function resendVerification(){
+  showError('');
+  try{
+    const result = await auth.signInWithEmailAndPassword($('email').value.trim(), $('pass').value);
+    if(result.user.emailVerified) showError('This email is already verified.');
+    else { await result.user.sendEmailVerification(); showError('A new verification email has been sent.'); }
+    await auth.signOut();
+  }catch(e){ showError(e.message); }
+}
+
+function showMap(){
+  $('login').hidden = true; $('app').hidden = false;
+  if(map) { map.remove(); map = null; }
+  map = L.map('map').setView([22,79],4);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'© OpenStreetMap'}).addTo(map);
+}
+const age = t => { const m=Math.floor((Date.now()-t)/60000); return m<1?'':' ('+m+' min ago)'; };
+function pin(id,m,name){
+  if(typeof m.lat!=='number'||typeof m.lng!=='number') return;
+  const label=document.createElement('span'); label.textContent=(name||'Member')+age(m.t||Date.now());
+  if(!markers[id]){
+    const dot=L.circleMarker([m.lat,m.lng],{radius:9,color:'#101a10',fillColor:'#f5c400',fillOpacity:1}).bindTooltip(label,{permanent:true});
+    markers[id]=L.featureGroup([L.circle([m.lat,m.lng],{radius:Math.max(0,Number(m.acc)||0),weight:1}),dot]).addTo(map);
+  }else{
+    const layers=markers[id].getLayers();
+    layers[0].setLatLng([m.lat,m.lng]).setRadius(Math.max(0,Number(m.acc)||0));
+    layers[1].setLatLng([m.lat,m.lng]).setTooltipContent(label);
+  }
+}
+function prune(keep){ for(const id in markers) if(!keep[id]){markers[id].remove();delete markers[id];} }
+function clearLocationWatch(){ if(watchId!==null){navigator.geolocation.clearWatch(watchId);watchId=null;} }
+
+async function join(user,code){
+  me={uid:user.uid,name:(user.email||'member').split('@')[0]};
+  roomRef=db.ref('rooms/'+code);
+  showMap();
+  $('who').textContent=me.name+' in '+code;
+  $('panel').hidden=true; $('ptt').hidden=false; $('out').textContent='Log out and stop sharing';
+  roomRef.child('members').on('value',snapshot=>{
+    const all=snapshot.val()||{}, keep={};
+    Object.keys(all).forEach(uid=>{
+      keep[uid]=1;
+      if(uid!==me.uid) pin(uid,all[uid],all[uid].name||'Friend');
+    });
+    prune(keep);
+  },showMessage);
+  db.ref('.info/connected').on('value',s=>$('status').textContent=s.val()?'Ready':'Offline');
+  if(!navigator.geolocation){showMessage('This browser does not support location.');return;}
+  watchId=navigator.geolocation.watchPosition(async p=>{
+    const {latitude:lat,longitude:lng,accuracy:acc}=p.coords;
+    pin(me.uid,{lat,lng,acc,t:Date.now()},'You');
+    try{ await roomRef.child('members/'+me.uid).update({name:me.name,lat,lng,acc,t:firebase.database.ServerValue.TIMESTAMP}); }
+    catch(e){showMessage('Could not update location: '+e.message);}
+    if(map) map.setView([lat,lng],15);
+  },()=>showMessage('Location permission was not granted. You can log out; location sharing needs permission.'),{enableHighAccuracy:true,maximumAge:10000});
+  const clips=roomRef.child('clips');
+  clips.limitToLast(20).on('child_added',s=>{
+    const c=s.val();
+    if(c && c.uid!==me.uid && typeof c.audio==='string'){queue.push(c);playNext();}
+  },showMessage);
+}
+function openAdmin(user){
+  showMap(); $('who').textContent='Admin'; $('status').textContent='Admin mode';
+  $('ptt').hidden=true; $('panel').hidden=false; $('out').textContent='Log out';
+  const panel=$('panel');
+  panel.innerHTML='';
+  const heading=document.createElement('p'); heading.textContent='Invite a user to a group'; panel.append(heading);
+  const code=document.createElement('input'); code.placeholder='Group code (8+ characters)'; code.id='inviteCode'; panel.append(code);
+  const uid=document.createElement('input'); uid.placeholder='User Firebase UID'; uid.id='inviteUid'; panel.append(uid);
+  const add=document.createElement('button'); add.textContent='Create invitation'; add.onclick=async()=>{
+    try{
+      const c=code.value.trim(), u=uid.value.trim();
+      if(!validRoom(c)||!u) throw new Error('Enter a valid group code and user UID.');
+      await db.ref('rooms/'+c+'/invites/'+u).set(true);
+      showMessage('Invitation created. Share the group code with that user.');
+    }catch(e){showMessage('Invitation failed: '+e.message);}
+  }; panel.append(add);
+  const note=document.createElement('small'); note.textContent='Only invite people you trust. Ask users to share their Firebase UID with you privately.'; panel.append(note);
+}
+function playNext(){
+  if(playing||!queue.length)return;
+  const c=queue.shift(); playing=true; $('status').textContent=(c.name||'Friend')+' is talking';
+  player.src=c.audio;
+  const done=()=>{playing=false;$('status').textContent='Ready';playNext();};
+  player.onended=player.onerror=done;
+  player.play().catch(()=>{done();showMessage('Tap the screen to allow audio playback.');});
+}
+async function startTalking(){
+  if(holding)return;
+  if(!me||!roomRef)return;
+  holding=true;
+  try{
+    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia) throw new Error('Microphone is unavailable. Use HTTPS and a supported browser.');
+    stream=stream||await navigator.mediaDevices.getUserMedia({audio:true});
+    if(!holding)return;
+    const parts=[];
+    const mime=MediaRecorder.isTypeSupported('audio/webm')?'audio/webm':'';
+    rec=new MediaRecorder(stream,mime?{mimeType:mime}:{});
+    const current=rec, target=roomRef;
+    current.ondataavailable=e=>{if(e.data&&e.data.size)parts.push(e.data);};
+    current.onstop=()=>{
+      if(!parts.length)return;
+      const reader=new FileReader();
+      reader.onload=async()=>{
+        try{await target.child('clips').push().set({uid:me.uid,name:me.name,audio:reader.result});}
+        catch(e){showMessage('Voice message failed: '+e.message);}
+      };
+      reader.readAsDataURL(new Blob(parts,{type:current.mimeType||'audio/webm'}));
+    };
+    current.start();
+    $('ptt').classList.add('on'); $('ptt').textContent='Talking';
+    setTimeout(()=>{if(rec===current)stopTalking();},15000);
+  }catch(e){holding=false;showMessage(e.message||'Microphone permission was not granted.');}
+}
+function stopTalking(){
+  holding=false;
+  if(rec&&rec.state==='recording')rec.stop();
+  rec=null; $('ptt').classList.remove('on'); $('ptt').textContent='Hold to talk';
+}
+$('signupBtn').onclick=signUp;
+$('loginBtn').onclick=e=>{e.preventDefault();login(false);};
+$('adminBtn').onclick=()=>login(true);
+$('resendBtn').onclick=resendVerification;
+$('login').addEventListener('submit',e=>{e.preventDefault();login(false);});
+const ptt=$('ptt');
+ptt.onpointerdown=e=>{e.preventDefault();ptt.setPointerCapture(e.pointerId);startTalking();};
+ptt.onpointerup=ptt.onpointercancel=stopTalking;
+ptt.oncontextmenu=e=>e.preventDefault();
+$('out').onclick=async()=>{
+  stopTalking(); clearLocationWatch();
+  if(roomRef&&me){
+    try{await roomRef.child('members/'+me.uid).remove();}catch(e){}
+    roomRef.child('members').off(); roomRef.child('clips').off();
+  }
+  if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;}
+  await auth.signOut(); location.reload();
+};
+function showMessageSafe(e){showMessage(e&&e.message?e.message:String(e));}
+function showMessage(e){$('msg').textContent=e&&e.message?e.message:String(e||'');}
+</script>
+</body>
+</html>
