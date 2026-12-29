@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Over: walkie-talkie with a friends map</title>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700&family=Barlow:wght@400;600&display=swap" rel="stylesheet">
+<link href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" rel="stylesheet">
+<style>
+:root{--yellow:#f5c400;--body:#1d2a33;--lcd:#c5d6b8;--ink:#101a10;--red:#d93a26}
+*{box-sizing:border-box}
+body{margin:0;height:100dvh;font:16px Barlow,sans-serif;background:var(--body);color:#fff}
+h1{font:700 64px/1 'Barlow Condensed',sans-serif;margin:0;color:var(--yellow)}
+[hidden]{display:none!important}
+form{max-width:360px;margin:0 auto;padding:12vh 20px;display:grid;gap:12px}
+input,button{font:inherit;padding:14px;border-radius:8px;border:2px solid transparent}
+button{background:var(--yellow);color:var(--ink);font-weight:600;cursor:pointer}
+button.plain{background:none;color:#fff;border-color:#ffffff55}
+:focus-visible{outline:3px solid #fff;outline-offset:2px}
+#app{height:100%;display:flex;flex-direction:column}
+#map{flex:1}
+#deck{padding:12px 16px calc(16px + env(safe-area-inset-bottom));display:grid;gap:12px;border-top:6px solid var(--yellow)}
+#lcd{background:var(--lcd);color:var(--ink);border-radius:6px;padding:10px 12px;display:flex;justify-content:space-between;gap:8px}
+#ptt{width:132px;height:132px;border-radius:50%;margin:auto;font:700 30px 'Barlow Condensed',sans-serif;border:10px solid #0b1217;touch-action:none;user-select:none;-webkit-user-select:none}
+#ptt.on{background:var(--red);color:#fff}
+#msg{min-height:20px;color:var(--yellow)}
+</style>
+</head>
+<body>
+<form id="login">
+  <h1>Over</h1>
+  <p>Talk to your friends and see where they are.</p>
+  <input id="email" type="email" placeholder="Email" required autocomplete="email">
+  <input id="pass" type="password" placeholder="Password (6+ characters)" required minlength="6">
+  <input id="room" placeholder="Secret group code (8+ characters)" required minlength="8" pattern="[A-Za-z0-9_\-]+" title="Letters, numbers, - or _">
+  <button value="in">Log in</button>
+  <button value="up" class="plain">Create account</button>
+  <button value="admin" class="plain" formnovalidate>Admin log in</button>
+  <small>Joining shares your live location with everyone who has this group code.</small>
+  <div id="err" role="alert"></div>
+</form>
+
+<div id="app" hidden>
+  <div id="map"></div>
+  <div id="deck">
+    <div id="lcd"><span id="who"></span><span id="status">Ready</span></div>
+    <button id="ptt">Hold to talk</button>
+    <div id="msg" role="status"></div>
+    <div id="panel" hidden style="max-height:30dvh;overflow:auto"></div>
+    <button id="out" class="plain">Log out and stop sharing</button>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script>
+// PASTE YOUR FIREBASE CONFIG HERE
+const firebaseConfig = {
+  apiKey: "PASTE",
+  authDomain: "PASTE",
+  databaseURL: "PASTE",
+  projectId: "PASTE",
+  appId: "PASTE"
+};
+
+const $ = id => document.getElementById(id);
+if (firebaseConfig.apiKey === "PASTE") $('err').textContent = 'Setup needed: paste your Firebase config into this file.';
+firebase.initializeApp(firebaseConfig);
+const auth = firebase.auth(), db = firebase.database();
+const player = new Audio(), queue = [], markers = {};
+let map, roomRef, me, watch, stream, rec, holding = false, playing = false;
+
+$('login').onsubmit = async e => {
+  e.preventDefault();
+  $('err').textContent = '';
+  player.play().catch(() => {});
+  const up = e.submitter && e.submitter.value === 'up';
+  try {
+    const r = await auth[up ? 'createUserWithEmailAndPassword' : 'signInWithEmailAndPassword']($('email').value, $('pass').value);
+    if (e.submitter && e.submitter.value === 'admin') {
+      const a = await db.ref('admins/' + r.user.uid).get().catch(() => null);
+      if (!a || !a.val()) { await auth.signOut(); throw new Error('This account is not an admin.'); }
+      return admin();
+    }
+    if (!/^[A-Za-z0-9_\-]{8,}$/.test($('room').value)) throw new Error('Enter a group code of 8+ characters.');
+    join(r.user, $('room').value);
+  } catch (x) { $('err').textContent = x.message; }
+};
+
+function showMap() {
+  $('login').hidden = true; $('app').hidden = false;
+  map = L.map('map').setView([22, 79], 4);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap' }).addTo(map);
+}
+
+const age = t => { const m = Math.floor((Date.now() - t) / 60000); return m < 1 ? '' : ' (' + m + ' min ago)'; };
+
+function pin(id, m, name) {
+  const label = document.createElement('span');
+  label.textContent = name + age(m.t);
+  if (!markers[id]) {
+    const dot = L.circleMarker([m.lat, m.lng], { radius: 10, color: '#101a10', fillColor: '#f5c400', fillOpacity: 1 }).bindTooltip(label, { permanent: true });
+    markers[id] = L.featureGroup([L.circle([m.lat, m.lng], { radius: m.acc || 0, weight: 1 }), dot]).addTo(map);
+  } else {
+    const [area, dot] = markers[id].getLayers();
+    area.setLatLng([m.lat, m.lng]).setRadius(m.acc || 0);
+    dot.setLatLng([m.lat, m.lng]).setTooltipContent(label);
+  }
+}
+
+function prune(keep) {
+  for (const id in markers) if (!keep[id]) { markers[id].remove(); delete markers[id]; }
+}
+
+function admin() {
+  showMap();
+  $('who').textContent = 'Admin';
+  $('ptt').hidden = true; $('panel').hidden = false;
+  $('out').textContent = 'Log out';
+  let rooms = {}, banned = {};
+  const draw = () => {
+    const keep = {}, panel = $('panel');
+    panel.textContent = '';
+    const row = (text, button, action) => {
+      const d = document.createElement('p'), b = document.createElement('button');
+      d.textContent = text + ' ';
+      b.textContent = button; b.onclick = () => action().catch(fail);
+      d.append(b); panel.append(d);
+    };
+    for (const code in rooms) for (const id in rooms[code].members || {}) {
+      const m = rooms[code].members[id], key = code + id;
+      keep[key] = 1; pin(key, m, m.name);
+      row(m.name + ' in ' + code + age(m.t), 'Block', async () => {
+        await db.ref('banned/' + id).set(m.name);
+        await db.ref('rooms/' + code + '/members/' + id).remove();
+      });
+    }
+    for (const id in banned) row(banned[id] + ' is blocked', 'Unblock', () => db.ref('banned/' + id).remove());
+    prune(keep);
+  };
+  db.ref('rooms').on('value', s => { rooms = s.val() || {}; draw(); }, fail);
+  db.ref('banned').on('value', s => { banned = s.val() || {}; draw(); }, fail);
+  setInterval(draw, 30000);
+}
+
+function join(user, code) {
+  me = { uid: user.uid, name: user.email.split('@')[0] };
+  roomRef = db.ref('rooms/' + code);
+  showMap();
+  $('who').textContent = me.name + ' in ' + code;
+  const mine = roomRef.child('members/' + me.uid);
+  db.ref('.info/connected').on('value', s => $('status').textContent = s.val() ? 'Ready' : 'Offline');
+  let centered = false;
+  watch = navigator.geolocation.watchPosition(p => {
+    const { latitude: lat, longitude: lng, accuracy: acc } = p.coords;
+    pin(me.uid, { lat, lng, acc, t: Date.now() }, 'You');
+    mine.set({ name: me.name, lat, lng, acc, t: firebase.database.ServerValue.TIMESTAMP }).catch(fail);
+    if (!centered) { map.setView([lat, lng], 15); centered = true; }
+  }, () => $('msg').textContent = 'Allow location access so friends can see you.', { enableHighAccuracy: true });
+
+  let others = {};
+  const draw = () => {
+    for (const id in others) if (id !== me.uid) pin(id, others[id], others[id].name);
+    prune({ ...others, [me.uid]: 1 });
+  };
+  roomRef.child('members').on('value', s => { others = s.val() || {}; draw(); }, fail);
+  setInterval(draw, 30000);
+
+  const clips = roomRef.child('clips');
+  clips.orderByKey().startAt(clips.push().key).on('child_added', s => {
+    const c = s.val();
+    if (c.uid !== me.uid) { queue.push(c); playNext(); }
+  }, fail);
+}
+
+function fail(e) { $('msg').textContent = e.message; }
+
+function playNext() {
+  if (playing || !queue.length) return;
+  const c = queue.shift();
+  playing = true;
+  $('status').textContent = c.name + ' is talking';
+  player.src = c.audio;
+  const done = () => { playing = false; $('status').textContent = 'Ready'; playNext(); };
+  player.onended = player.onerror = done;
+  player.play().catch(() => { done(); $('msg').textContent = 'Tap the screen to allow sound.'; });
+}
+
+async function start() {
+  if (holding) return;
+  holding = true;
+  try {
+    stream = stream || await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch { holding = false; $('msg').textContent = 'Allow microphone access to talk.'; return; }
+  if (!holding) return;
+  const parts = [];
+  const type = MediaRecorder.isTypeSupported('audio/mp4') ? 'audio/mp4' : '';
+  const r = rec = new MediaRecorder(stream, type ? { mimeType: type } : {});
+  const room = roomRef;
+  r.ondataavailable = e => parts.push(e.data);
+  r.onstop = () => {
+    const f = new FileReader();
+    f.onload = () => {
+      const ref = room.child('clips').push();
+      ref.set({ uid: me.uid, name: me.name, audio: f.result }).catch(fail);
+      setTimeout(() => ref.remove(), 60000);
+    };
+    f.readAsDataURL(new Blob(parts, { type: r.mimeType }));
+  };
+  r.start();
+  $('ptt').classList.add('on'); $('ptt').textContent = 'Talking';
+  setTimeout(() => { if (rec === r) stop(); }, 20000);
+}
+
+function stop() {
+  holding = false;
+  if (rec && rec.state === 'recording') rec.stop();
+  rec = null;
+  $('ptt').classList.remove('on'); $('ptt').textContent = 'Hold to talk';
+}
+
+const ptt = $('ptt');
+ptt.onpointerdown = e => { ptt.setPointerCapture(e.pointerId); start(); };
+ptt.onpointerup = ptt.onpointercancel = stop;
+ptt.onkeydown = e => { if (e.key === ' ' && !e.repeat) start(); };
+ptt.onkeyup = e => { if (e.key === ' ') stop(); };
+ptt.oncontextmenu = e => e.preventDefault();
+
+$('out').onclick = async () => {
+  stop();
+  navigator.geolocation.clearWatch(watch);
+  if (me) await roomRef.child('members/' + me.uid).remove().catch(() => {});
+  await auth.signOut();
+  location.reload();
+};
+</script>
+</body>
+</html>
