@@ -189,10 +189,26 @@ function join(user, code) {
   setInterval(draw, 30000);
 
   const clips = roomRef.child('clips');
-  clips.orderByKey().startAt(clips.push().key).on('child_added', s => {
-    const c = s.val();
-    if (c.uid !== me.uid) { queue.push(c); playNext(); }
+  const joined = clips.push().key;
+  $('panel').hidden = false;
+  clips.orderByKey().on('child_added', s => {
+    const c = s.val(), row = document.createElement('p'), b = document.createElement('button');
+    b.textContent = '▶ ' + (c.uid === me.uid ? 'You' : c.name) + ', ' + sentAt(s.key);
+    b.className = 'plain';
+    b.style.width = '100%';
+    b.onclick = () => { queue.push(c); playNext(); };
+    row.append(b);
+    $('panel').prepend(row);
+    if (s.key > joined && c.uid !== me.uid) { queue.push(c); playNext(); }
   }, fail);
+}
+
+// The first 8 characters of a Firebase key hold the time it was made
+function sentAt(key) {
+  const chars = '-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz';
+  let t = 0;
+  for (let i = 0; i < 8; i++) t = t * 64 + chars.indexOf(key[i]);
+  return new Date(t).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 }
 
 function fail(e) { $('msg').textContent = e.message; }
@@ -225,7 +241,6 @@ async function start() {
     f.onload = () => {
       const ref = room.child('clips').push();
       ref.set({ uid: me.uid, name: me.name, audio: f.result }).catch(fail);
-      setTimeout(() => ref.remove(), 60000);
     };
     f.readAsDataURL(new Blob(parts, { type: r.mimeType }));
   };
